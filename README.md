@@ -22,11 +22,22 @@ The numbers above are only an example.
 
 ## Install
 
-You need macOS and Python 3.9 or newer. The Python that ships with the Command Line Tools is enough (`xcode-select --install`). There are no other dependencies.
+With [Homebrew](https://brew.sh):
+
+```bash
+brew install wafieabiyya/tap/sapu
+```
+
+That is all. Run `sapu` to scan. Update with `brew upgrade sapu`, remove with `brew uninstall sapu`.
+
+<details>
+<summary>Without Homebrew</summary>
+
+You need macOS with the Command Line Tools (`xcode-select --install`), which include Python. This downloads one fixed version:
 
 ```bash
 mkdir -p ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/wafieabiyya/sapu/main/sapu -o ~/.local/bin/sapu
+curl -fsSL https://raw.githubusercontent.com/wafieabiyya/sapu/v0.3.0/sapu -o ~/.local/bin/sapu
 chmod +x ~/.local/bin/sapu
 ```
 
@@ -36,7 +47,9 @@ If you get `command not found`, add the folder to your `PATH` and open a new ter
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 ```
 
-To update, run the `curl` command again. To uninstall, delete `~/.local/bin/sapu` and `~/.local/share/sapu`.
+To remove it, delete `~/.local/bin/sapu`.
+
+</details>
 
 ## Usage
 
@@ -62,7 +75,16 @@ First time? Start with `sapu`, then `sapu clean --dry-run`.
 - **Items that can lose data always need confirmation**, even with `--yes`.
 - **Project dependencies are only reported.** An old-looking `node_modules` can be the only install of a project you still work on.
 - **Docker volumes are never touched**, because they may hold databases.
-- **Symlinks are not followed**, and `sudo` is refused.
+- **Symlinks and mounted disks are refused**, and so is `sudo`.
+
+## Security
+
+- **No network access, no telemetry.** The tool never sends anything anywhere.
+- **Scanning a project never runs its code.** `sapu` reads Git and `package.json` files directly instead of calling `git` or `npm`.
+- **`sapu docker` only works with Docker on this Mac.** If your Docker points to a remote server, it stops.
+- **One readable file, no dependencies.** You can read all of it before running it.
+
+`sapu` has had no independent security audit. If you find a problem, please open an issue.
 
 ## Limitations
 

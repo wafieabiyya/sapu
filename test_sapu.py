@@ -4,6 +4,7 @@ import importlib.machinery
 import importlib.util
 import io
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -142,12 +143,18 @@ class SapuTest(unittest.TestCase):
 
         def fake(command, timeout=60):
             calls.append(" ".join(command))
-            return 0, "", ""
+            return 0, "unix:///var/run/docker.sock" if "context" in command else "", ""
         with mock.patch.object(sapu, "run", fake), mock.patch("time.sleep"), \
+                mock.patch.dict(os.environ), \
                 mock.patch.object(sapu.shutil, "which", return_value="docker"):
+            os.environ.pop("DOCKER_HOST", None)
             self.cli("docker", "--prune", "--yes")
-        self.assertIn("docker builder prune -af", calls)
-        self.assertFalse([c for c in calls if "volume" in c or "system prune" in c])
+            self.assertIn("docker builder prune -af", calls)
+            self.assertFalse([c for c in calls if "volume" in c or "system prune" in c])
+            calls.clear()
+            os.environ["DOCKER_HOST"] = "ssh://root@production"
+            self.assertEqual(self.cli("docker", "--prune", "--yes")[0], 2)
+            self.assertEqual(calls, [])
 
     def test_projects_flags_installs_that_are_still_needed(self):
         repo = self.home / "Work/app"
@@ -181,6 +188,55 @@ class SapuTest(unittest.TestCase):
         self.git(repo, "commit", "-m", "a")
         self.fill("Work/mono/node_modules/husky", kb=1)
         self.assertIn("dependencies not installed: ~/Work/mono/frontend", self.cli("check")[1])
+
+    def test_a_file_next_to_the_script_cannot_hijack_it(self):
+        script = self.home / "sapu"
+        shutil.copy(Path(__file__).with_name("sapu"), script)
+        (self.home / "argparse.py").write_text("print('HIJACKED'); raise SystemExit")
+        env = {**os.environ, "PYTHONPATH": str(self.home)}
+        out = subprocess.run([str(script), "--version"], stdout=subprocess.PIPE, cwd=self.home,
+                             env=env, universal_newlines=True).stdout
+        self.assertEqual(out.strip(), f"sapu {sapu.VERSION}")
+
+    def test_scanning_a_project_never_runs_git(self):
+        repo = self.home / "Work/evil"
+        repo.mkdir(parents=True)
+        self.git(repo, "init")
+        self.git(repo, "commit", "--allow-empty", "-m", "a")
+        self.fill("Work/evil/node_modules", kb=1)
+        started = []
+        real = subprocess.run
+        with mock.patch.object(sapu.subprocess, "run",
+                               lambda c, **k: started.append(c[0]) or real(c, **k)):
+            self.assertIn("Checked 1 repos", self.cli("check")[1])
+            self.cli("projects")
+        self.assertLessEqual(set(started), {"/usr/bin/du"})
+
+    def test_escape_codes_in_names_are_not_printed(self):
+        self.fill("bad\x1b[31mname")
+        out = self.cli("large")[1]
+        self.assertIn("bad?[31mname", out)
+        self.assertNotIn("\x1b", out)
+
+    def test_mounted_disks_are_refused(self):
+        npm = self.fill(".npm/_cacache")
+        real = sapu.run
+        for listing in (f"/dev/disk9 on {npm}/disk (apfs, local)\n", ""):  # mounted, unreadable
+            with mock.patch.object(sapu, "run", lambda c, timeout=60:
+                                   (0, listing, "") if c == ["/sbin/mount"] else real(c, timeout)):
+                self.assertEqual(self.cli("clean", "--yes")[0], 1)
+            self.assertTrue((npm / "data.bin").exists())
+
+    def test_refuses_a_home_owned_by_someone_else(self):
+        with mock.patch.object(sapu, "HOME", Path("/")):
+            self.assertEqual(self.cli("clean", "--yes")[0], 2)
+
+    def test_special_files_do_not_hang_the_scan(self):
+        repo = self.home / "Work/odd"
+        repo.mkdir(parents=True)
+        os.mkfifo(repo / ".git")
+        os.mkfifo(repo / "package.json")
+        self.assertEqual(self.cli("check")[0], 0)
 
 
 if __name__ == "__main__":

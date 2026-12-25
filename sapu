@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """sapu - a macOS disk cleaner that scans first and asks before deleting.
 
 Rules it sticks to:
@@ -6,6 +6,7 @@ Rules it sticks to:
   * "safe" items are rebuilt automatically. "review" items must be picked by ID.
   * Items whose app is currently running are skipped.
   * Project dependencies are only reported, and Docker volumes are never touched.
+  * No network access, and nothing inside a scanned project is ever executed.
 """
 import argparse
 import json
@@ -19,7 +20,7 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 HOME = Path.home()
 AS = "Library/Application Support"
 HISTORY = ".local/share/sapu/history.jsonl"
@@ -145,9 +146,24 @@ def size(kb):
     return f"{kb / 1024:.0f} MB" if kb >= 1024 else f"{kb} KB"
 
 
+def clean_text(text):
+    """File names can hold terminal escape codes. Never print them raw."""
+    return "".join(c if c.isprintable() else "?" for c in str(text))
+
+
+def read_small(path, limit=5_000_000):
+    """Read a regular file, or return "" for anything missing, huge or special."""
+    try:
+        if path.is_file() and path.stat().st_size <= limit:
+            return path.read_text(errors="replace")
+    except OSError:
+        pass
+    return ""
+
+
 def du_kb(path):
     """Size on disk in KB. None when it cannot be measured, so it never shows up as 0."""
-    _, out, _ = run(["du", "-xsk", str(path)], timeout=90)
+    _, out, _ = run(["/usr/bin/du", "-xsk", str(path)], timeout=90)
     m = re.match(r"\s*(\d+)\s", out)
     return int(m.group(1)) if m else None
 
@@ -164,7 +180,7 @@ def disk():
 
 
 def running_processes():
-    code, out, _ = run(["ps", "-axo", "pid=,command="], timeout=15)
+    code, out, _ = run(["/bin/ps", "-axo", "pid=,command="], timeout=15)
     if code != 0:
         return None
     own = {str(os.getpid()), str(os.getppid())}
@@ -190,13 +206,23 @@ def locations(item):
     return found
 
 
+def holds_other_disk(path):
+    """True when path is, or contains, another mounted disk. Also True if we cannot tell."""
+    code, out, _ = run(["/sbin/mount"], timeout=15)
+    mounts = re.findall(r"^.+? on (/.*) \([^()]*\)$", out, re.M)
+    if code != 0 or not mounts:
+        return True
+    root = str(path.resolve())
+    return any(m == root or m.startswith(root + "/") for m in mounts)
+
+
 def may_delete(path):
-    """Refuse symlinks and anything that really lives outside the home folder."""
+    """Refuse symlinks, other disks, and anything that really lives outside the home folder."""
     home = HOME.resolve()
     if path.is_symlink():
         return False
     real, relative = path.resolve(), path.relative_to(HOME)
-    if home not in real.parents or real != home / relative:
+    if home not in real.parents or real != home / relative or holds_other_disk(path):
         return False
     return len(relative.parts) >= 2 or any(str(relative) in i.patterns for i in CATALOG)
 
@@ -228,9 +254,9 @@ def collect():
 
 def short(p):
     try:
-        return f"~/{Path(p).relative_to(HOME)}"
+        return clean_text(f"~/{Path(p).relative_to(HOME)}")
     except ValueError:
-        return str(p)
+        return clean_text(p)
 
 
 def record(before, after, items):
@@ -315,7 +341,7 @@ def delete(path):
     """Delete one path. Returns a list of errors, empty when it went fine."""
     errors = []
     if not may_delete(path):
-        return [f"refused, symlink or outside home: {path}"]
+        return [f"refused, it is a symlink, another disk or outside home: {path}"]
     if path.is_dir():
         shutil.rmtree(path, onerror=lambda _f, p, e: errors.append(f"{p}: {e[1]}"))
     else:
@@ -372,15 +398,27 @@ def cmd_clean(a):
     after = disk()
     record(before, after, deleted)
     for e in problems[:10]:
-        print(style("33", f"  failed: {e}"))
+        print(style("33", f"  failed: {clean_text(e)}"))
     print(f"\nFree space: {size(before['free_kb'])} before, {bold(size(after['free_kb']))} after")
     return 1 if problems else 0
+
+
+def docker_host():
+    """The Docker endpoint in use. It can be a remote server, not this Mac."""
+    if os.environ.get("DOCKER_HOST"):
+        return os.environ["DOCKER_HOST"]
+    return run(["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"])[1].strip()
 
 
 def cmd_docker(a):
     if not shutil.which("docker"):
         print("Docker is not installed.")
         return 0
+    host = docker_host()
+    if not host.startswith("unix://"):
+        print(f"Docker points to {clean_text(host) or 'an unknown host'}, not to this Mac. "
+              "Nothing was read or deleted.")
+        return 2
     code, out, _ = run(["docker", "system", "df"])
     if code != 0:
         print("Docker is not running. Open Docker Desktop and try again.")
@@ -398,7 +436,7 @@ def cmd_docker(a):
     if unused:
         print(f"\n{bold('Images without a container')} (report only, a project may still need them):")
         for n, s, age in unused:
-            print(f"  {s:>9}  {age:<15} {n}")
+            print(f"  {s:>9}  {age:<15} {clean_text(n)}")
     print(f"\nDangling images: {len(set(dangling.split()))}")
     print("Volumes are never touched, they may hold databases.")
     if not a.prune:
@@ -451,15 +489,25 @@ def find_repos(roots):
     return repos
 
 
+def git_dir(repo):
+    """Find a repo's git folder by reading files. Running git here could execute repo config."""
+    dot = repo / ".git"
+    if dot.is_dir():
+        return dot
+    m = re.match(r"gitdir: (.+)", read_small(dot))
+    return repo / m.group(1).strip() if m else dot
+
+
+def shared_git_dir(repo):
+    """Worktrees of one repo share this folder."""
+    g = git_dir(repo)
+    return (g / (read_small(g / "commondir").strip() or ".")).resolve()
+
+
 def last_active(repo):
-    _, out, _ = run(["git", "-C", str(repo), "log", "-1", "--format=%ct"], timeout=15)
-    _, gd, _ = run(["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"], timeout=15)
-    times = [int(out)] if out.strip().isdigit() else []
-    try:
-        times.append(int(os.path.getmtime(os.path.join(gd.strip(), "logs", "HEAD"))))
-    except OSError:
-        pass
-    return max(times) if times else None
+    """When HEAD last moved on this Mac: a commit, checkout, merge or clone."""
+    times = re.findall(r"> (\d+) [+-]\d{4}\t", read_small(git_dir(repo) / "logs/HEAD"))
+    return int(times[-1]) if times else None
 
 
 def project_roots(folders):
@@ -480,11 +528,7 @@ def cmd_projects(a):
     for r in repos.values():
         for l in r["links"]:
             linked.setdefault(l.resolve(), []).append(l)
-    origin = {}  # worktrees of one repo share the same git common dir
-    for d in repos:
-        _, o, _ = run(["git", "-C", str(d), "rev-parse", "--path-format=absolute",
-                       "--git-common-dir"], timeout=15)
-        origin[d] = o.strip() or str(d)
+    origin = {d: shared_git_dir(d) for d in repos}
     copies = {}
     for d, r in repos.items():
         for p in r["deps"]:
@@ -520,10 +564,10 @@ def cmd_projects(a):
 def missing_packages(folder, repo):
     """(all dependencies, those not found), looked up like Node does: up to the repo root."""
     try:
-        data = json.loads((folder / "package.json").read_text())
-    except (OSError, ValueError):
+        data = json.loads(read_small(folder / "package.json"))
+        deps = set(data.get("dependencies") or {}) | set(data.get("devDependencies") or {})
+    except (ValueError, AttributeError, TypeError):
         return set(), set()
-    deps = set(data.get("dependencies", {})) | set(data.get("devDependencies", {}))
     if (folder / ".pnp.cjs").exists():  # Yarn PnP has no node_modules by design
         return deps, set()
     up = [q for q in [folder, *folder.parents] if q == repo or repo in q.parents]
@@ -627,6 +671,9 @@ def main(argv=None):
         return 2
     if os.geteuid() == 0:
         print("Do not run sapu with sudo. Everything it cleans belongs to your own account.")
+        return 2
+    if not HOME.is_dir() or HOME.stat().st_uid != os.geteuid():
+        print("HOME does not point to your own home folder.")
         return 2
     return globals()[f"cmd_{a.command}"](a)
 
