@@ -28,24 +28,17 @@ The numbers above are only an example.
 
 ## Install
 
-With [Homebrew](https://brew.sh):
+Paste this in your terminal:
 
 ```bash
-brew install wafieabiyya/tap/sapu
+curl -fsSL https://raw.githubusercontent.com/wafieabiyya/sapu/main/install.sh | sh
 ```
 
-Then run `sapu`. Update with `brew upgrade sapu`, remove with `brew uninstall sapu`.
+Then run `sapu`. Run the same line again to update. To remove it, delete `~/.local/bin/sapu` and `~/.local/share/sapu`.
 
-You need macOS 12 or newer, on Apple silicon or Intel. Nothing else has to be installed.
+You need macOS 12 or newer, on Apple silicon or Intel. Nothing else has to be installed. The [installer](install.sh) is short: it downloads the latest release, checks its checksum, and puts one file in `~/.local/bin`. It never uses `sudo`.
 
-<details>
-<summary>Without Homebrew</summary>
-
-With Go: `go install github.com/wafieabiyya/sapu@latest`
-
-Or download the archive for your Mac from the [latest release](https://github.com/wafieabiyya/sapu/releases/latest), unpack it, and put `sapu` in a folder on your `PATH`. Use `arm64` for Apple silicon and `amd64` for Intel.
-
-</details>
+With Go you can also run `go install github.com/wafieabiyya/sapu@latest`.
 
 ## Usage
 
