@@ -22,6 +22,7 @@ type box struct {
 	processes []string
 	psErr     error
 	points    []string
+	installed []installedApp
 	mountErr  error
 }
 
@@ -34,7 +35,8 @@ func newBox(t *testing.T) *box {
 	b := &box{t: t, points: []string{"/"}}
 	b.app = &app{home: home, euid: 501, now: time.Now, sleep: func(time.Duration) {},
 		processes: func() ([]string, error) { return b.processes, b.psErr },
-		mounts:    func() ([]string, error) { return b.points, b.mountErr }}
+		mounts:    func() ([]string, error) { return b.points, b.mountErr },
+		apps:      func() []installedApp { return b.installed }}
 	return b
 }
 

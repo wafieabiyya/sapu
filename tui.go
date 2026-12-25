@@ -109,7 +109,7 @@ func (m *menuModel) show(s scannedMsg) {
 	slices.SortStableFunc(rows, func(a, b row) int { // safe first, size order is kept
 		return strings.Compare(string(b.item.level), string(a.item.level))
 	})
-	first := max(slices.IndexFunc(rows, func(r row) bool { return !r.inUse }), 0)
+	first := max(slices.IndexFunc(rows, func(r row) bool { return !r.locked() }), 0)
 	m.rows, m.disk, m.picked, m.cursor, m.screen = rows, s.disk, map[string]bool{}, first, picking
 	m.pickSafe()
 }
@@ -117,14 +117,14 @@ func (m *menuModel) show(s scannedMsg) {
 // pickSafe selects every safe item that can be deleted. Review items are never picked for you.
 func (m *menuModel) pickSafe() {
 	for _, r := range m.rows {
-		if r.item.level == safe && !r.inUse {
+		if r.item.level == safe && !r.locked() {
 			m.picked[r.item.id] = true
 		}
 	}
 }
 
 func (m *menuModel) selection() []row {
-	return slices.DeleteFunc(slices.Clone(m.rows), func(r row) bool { return r.inUse || !m.picked[r.item.id] })
+	return slices.DeleteFunc(slices.Clone(m.rows), func(r row) bool { return r.locked() || !m.picked[r.item.id] })
 }
 
 func (m *menuModel) needsYes() bool {
@@ -177,7 +177,7 @@ func (m *menuModel) pickKey(key string) (tea.Model, tea.Cmd) {
 	case "end", "G":
 		m.cursor = max(len(m.rows)-1, 0)
 	case "space", "x":
-		if m.cursor < len(m.rows) && !m.rows[m.cursor].inUse {
+		if m.cursor < len(m.rows) && !m.rows[m.cursor].locked() {
 			id := m.rows[m.cursor].item.id
 			m.picked[id] = !m.picked[id]
 		}
@@ -319,14 +319,17 @@ func (m *menuModel) list() (lines []string, focus int) {
 		if m.picked[r.item.id] {
 			box = "[x]"
 		}
-		if r.inUse {
+		if r.locked() {
 			box, flag = " - ", warnStyle.Render("  in use right now")
+			if !r.inUse {
+				flag = warnStyle.Render("  needs Full Disk Access")
+			}
 		}
 		line := fmt.Sprintf("%s %-24s %9s", box, r.item.name, r.amount())
 		if i == m.cursor {
 			pointer, line, focus = "> ", cursorStyle.Render(line), len(lines)
 			pointer = cursorStyle.Render(pointer)
-		} else if r.inUse {
+		} else if r.locked() {
 			line = dimStyle.Render(line)
 		}
 		lines = append(lines, pointer+line+flag)

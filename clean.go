@@ -22,6 +22,12 @@ type row struct {
 	inUse   bool
 }
 
+// blocked is a cache that macOS does not let this terminal read.
+func (r row) blocked() bool { return r.unknown && r.kb < minKB }
+
+// locked rows are shown, but cannot be deleted right now.
+func (r row) locked() bool { return r.inUse || r.blocked() }
+
 func (a *app) glob(pattern string) []string {
 	found, _ := fs.Glob(os.DirFS(a.home), pattern)
 	for i := range found {
@@ -30,7 +36,7 @@ func (a *app) glob(pattern string) []string {
 	return found
 }
 
-// collect finds and measures every catalog item, largest first.
+// collect finds and measures every catalog item and every other app cache, largest first.
 func (a *app) collect(progress func(done, total int)) []row {
 	processes, perr := a.processes()
 	var rows []row
@@ -49,6 +55,11 @@ func (a *app) collect(progress func(done, total int)) []row {
 			all = append(all, paths...)
 		}
 	}
+	detected, found := a.detect()
+	for _, i := range detected {
+		rows = append(rows, row{item: i, paths: found[i.id], inUse: inUse(i, processes, perr)})
+		all = append(all, found[i.id]...)
+	}
 	steps := make(chan struct{}, len(all))
 	sizes := measure(all, func() {
 		steps <- struct{}{}
@@ -62,6 +73,7 @@ func (a *app) collect(progress func(done, total int)) []row {
 			rows[n].unknown = rows[n].unknown || !sizes[p].ok
 		}
 	}
+	rows = slices.DeleteFunc(rows, func(r row) bool { return r.item.patterns == nil && r.blocked() })
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].kb > rows[j].kb })
 	return rows
 }
@@ -159,8 +171,8 @@ func size(kb int64) string {
 }
 
 func (r row) amount() string {
-	if r.unknown && r.kb < minKB {
-		return "unknown"
+	if r.blocked() {
+		return "no access"
 	}
 	return size(r.kb)
 }

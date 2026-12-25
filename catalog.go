@@ -26,10 +26,10 @@ const as = "Library/Application Support"
 func re(s string) *regexp.Regexp { return regexp.MustCompile(s) }
 
 // electron lists the standard cache folders of an Electron app, never its logins or documents.
-func electron(id, app string) item {
+func electron(id, folder, app string) item {
 	var patterns []string
-	for _, base := range []string{as + "/" + app, as + "/" + app + "/Partitions/*"} {
-		for _, c := range []string{"Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage"} {
+	for _, base := range []string{as + "/" + folder, as + "/" + folder + "/Partitions/*"} {
+		for _, c := range chromiumCaches {
 			patterns = append(patterns, base+"/"+c)
 		}
 	}
@@ -37,7 +37,14 @@ func electron(id, app string) item {
 		"Rebuilt when the app opens"}
 }
 
-// catalog is the only source of paths that can be deleted.
+func vscode() item {
+	i := electron("vscode", "Code", "Visual Studio Code")
+	i.name, i.note = "VS Code cache", "Local file history is kept"
+	i.patterns = append(i.patterns, as+"/Code/CachedExtensionVSIXs", as+"/Code/CachedData")
+	return i
+}
+
+// catalog lists what sapu knows by name. detect.go finds the caches of all other apps.
 var catalog = []item{
 	{"chrome", "Chrome cache", safe,
 		[]string{"Library/Caches/Google/Chrome", "Library/Caches/Google/Chrome-headless"},
@@ -69,15 +76,26 @@ var catalog = []item{
 		re(`\b(dart|flutter)\b`), "Downloaded again on pub get"},
 	{"xcode", "Xcode DerivedData", safe, []string{"Library/Developer/Xcode/DerivedData"},
 		re(`/Xcode\.app/|xcodebuild`), "First build is slower"},
-	{"vscode", "VS Code cache", safe,
-		[]string{as + "/Code/CachedExtensionVSIXs", as + "/Code/CachedData", as + "/Code/Cache",
-			as + "/Code/Code Cache"},
-		re(`/Visual Studio Code\.app/`), "Local file history is kept"},
-	electron("postman", "Postman"),
-	electron("notion", "Notion"),
-	electron("slack", "Slack"),
-	electron("openchamber", "OpenChamber"),
+	vscode(),
+	electron("postman", "Postman", "Postman"),
+	electron("notion", "Notion", "Notion"),
+	electron("slack", "Slack", "Slack"),
+	electron("discord", "discord", "Discord"),
+	electron("claude", "Claude", "Claude"),
+	electron("openchamber", "OpenChamber", "OpenChamber"),
+	{"safari", "Safari cache", safe,
+		[]string{"Library/Caches/com.apple.Safari", "Library/Containers/com.apple.Safari/Data/Library/Caches/*"},
+		re(`/Safari\.app/Contents/MacOS/Safari`), "History, passwords and bookmarks are kept"},
+	{"firefox", "Firefox cache", safe, []string{"Library/Caches/Firefox"},
+		re(`/Firefox\.app/`), "Logins and bookmarks are kept"},
+	{"edge", "Microsoft Edge cache", safe, []string{"Library/Caches/Microsoft Edge"},
+		re(`/Microsoft Edge\.app/`), "Logins and bookmarks are kept"},
+	{"brave", "Brave cache", safe, []string{"Library/Caches/BraveSoftware"},
+		re(`/Brave Browser\.app/`), "Logins and bookmarks are kept"},
 
+	{"spotify", "Spotify cache", review,
+		[]string{as + "/Spotify/PersistentCache", "Library/Caches/com.spotify.client"},
+		re(`/Spotify\.app/`), "Songs saved for offline listening download again"},
 	{"playwright", "Playwright browsers", review, []string{"Library/Caches/ms-playwright"},
 		re(`ms-playwright`), "Projects using it need: npx playwright install"},
 	{"huggingface", "Hugging Face models", review, []string{".cache/huggingface/hub"}, nil,
@@ -104,15 +122,6 @@ func inCatalog(rel string) bool {
 			if ok, _ := path.Match(p, rel); ok {
 				return true
 			}
-		}
-	}
-	return false
-}
-
-func knownID(id string) bool {
-	for _, i := range catalog {
-		if i.id == id {
-			return true
 		}
 	}
 	return false

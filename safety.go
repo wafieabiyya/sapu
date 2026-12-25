@@ -76,10 +76,10 @@ func mountPoints() ([]string, error) {
 	return points, nil
 }
 
-// mayDelete refuses everything that is not a plain catalog folder inside home.
+// mayDelete refuses everything that is not a plain cache or catalog folder inside home.
 func (a *app) mayDelete(path string) (rel string, err error) {
 	rel, err = filepath.Rel(a.home, path)
-	if err != nil || !filepath.IsLocal(rel) || !inCatalog(rel) {
+	if err != nil || !filepath.IsLocal(rel) || !(inCatalog(rel) || isAppCache(rel)) {
 		return "", errors.New("not a location sapu cleans")
 	}
 	info, err := os.Lstat(path)

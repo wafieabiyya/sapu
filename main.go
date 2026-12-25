@@ -1,7 +1,7 @@
 // sapu is a macOS disk cleaner that scans first and asks before deleting.
 //
 // Rules it sticks to:
-//   - Only paths listed in catalog.go can be deleted. There is no free-form path input.
+//   - Only the places in catalog.go and detect.go can be deleted. There is no free-form path input.
 //   - Safe items are rebuilt automatically. Review items are never picked for you.
 //   - Items whose app is currently running are skipped.
 //   - Project dependencies are only reported, and Docker volumes are never touched.
@@ -27,7 +27,7 @@ import (
 	"github.com/charmbracelet/x/term"
 )
 
-const version = "0.4.3"
+const version = "0.5.0"
 
 const help = `sapu - macOS disk cleaner: scans first, asks before deleting.
 
@@ -63,6 +63,7 @@ type app struct {
 	color       bool
 	processes   func() ([]string, error)
 	mounts      func() ([]string, error)
+	apps        func() []installedApp
 	docker      func(timeout time.Duration, args ...string) (string, error) // nil if not installed
 	now         func() time.Time
 	sleep       func(time.Duration)
@@ -101,6 +102,8 @@ func (a *app) printRow(r row) {
 	flag := ""
 	if r.inUse {
 		flag = a.warn("  in use, will be skipped")
+	} else if r.blocked() {
+		flag = a.warn("  needs Full Disk Access")
 	}
 	a.printf("  %9s  %-17s %-24s %s%s\n", r.amount(), r.item.id, r.item.name, a.dim(r.item.note), flag)
 }
@@ -113,15 +116,16 @@ func (a *app) scan(asJSON bool) int {
 	rows := visible(a.collect(nil))
 	if asJSON {
 		type jsonItem struct {
-			ID    string   `json:"id"`
-			Level level    `json:"level"`
-			KB    int64    `json:"kb"`
-			InUse bool     `json:"in_use"`
-			Paths []string `json:"paths"`
+			ID       string   `json:"id"`
+			Level    level    `json:"level"`
+			KB       int64    `json:"kb"`
+			InUse    bool     `json:"in_use"`
+			NoAccess bool     `json:"no_access"`
+			Paths    []string `json:"paths"`
 		}
 		items := []jsonItem{}
 		for _, r := range rows {
-			items = append(items, jsonItem{r.item.id, r.item.level, r.kb, r.inUse, r.paths})
+			items = append(items, jsonItem{r.item.id, r.item.level, r.kb, r.inUse, r.blocked(), r.paths})
 		}
 		e := json.NewEncoder(a.out)
 		e.SetIndent("", "  ")
@@ -143,9 +147,15 @@ func (a *app) scan(asJSON bool) int {
 		}
 	}
 	a.printExtras()
+	if slices.ContainsFunc(rows, row.blocked) {
+		a.println("\n" + accessHint)
+	}
 	a.println(a.dim("\nSee also: sapu docker, sapu projects, sapu large"))
 	return 0
 }
+
+const accessHint = "For the items without access, turn on Full Disk Access for your terminal app in\n" +
+	"System Settings > Privacy & Security, then open a new window."
 
 var installer = regexp.MustCompile(`(?i)\.(dmg|pkg|iso|xip|pkg\.zip)$`)
 
@@ -197,23 +207,29 @@ func (a *app) printExtras() {
 }
 
 func (a *app) clean(only, exclude []string, dryRun, yes bool) int {
+	rows := a.collect(nil)
 	for _, id := range append(slices.Clone(only), exclude...) {
-		if !knownID(id) {
+		if !slices.ContainsFunc(catalog, func(i item) bool { return i.id == id }) &&
+			!slices.ContainsFunc(rows, func(r row) bool { return r.item.id == id }) {
 			a.printf("Unknown ID: %s. See the list with: sapu scan\n", cleanText(id))
 			return 2
 		}
 	}
 	var targets []row
-	for _, r := range a.collect(nil) {
-		picked := r.item.level == safe && r.kb >= minKB
+	for _, r := range rows {
+		picked := r.item.level == safe && (r.kb >= minKB || r.blocked())
 		if len(only) > 0 {
-			picked = slices.Contains(only, r.item.id) && r.kb > 0
+			picked = slices.Contains(only, r.item.id) && (r.kb > 0 || r.blocked())
 		}
 		if !picked || slices.Contains(exclude, r.item.id) {
 			continue
 		}
 		if r.inUse {
 			a.printf("Skipped, in use: %s\n", r.item.name)
+			continue
+		}
+		if r.blocked() {
+			a.printf("Skipped, macOS does not allow it: %s\n", r.item.name)
 			continue
 		}
 		targets = append(targets, r)
@@ -429,7 +445,8 @@ func main() {
 		home: home, in: os.Stdin, out: os.Stdout, euid: os.Geteuid(),
 		interactive: outTTY && term.IsTerminal(os.Stdin.Fd()) && os.Getenv("TERM") != "dumb",
 		color:       outTTY && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb",
-		processes:   runningProcesses, mounts: mountPoints, now: time.Now, sleep: time.Sleep,
+		processes:   runningProcesses, mounts: mountPoints,
+		apps: func() []installedApp { return installedApps(home) }, now: time.Now, sleep: time.Sleep,
 	}
 	if path, err := exec.LookPath("docker"); err == nil {
 		a.docker = func(timeout time.Duration, args ...string) (string, error) {

@@ -1,6 +1,6 @@
 # sapu
 
-A macOS disk cleaner for developers, right in your terminal. It scans first and asks before deleting.
+A macOS disk cleaner, right in your terminal. It finds the caches of your apps, shows how big they are, and asks before deleting anything.
 
 *Sapu* is Indonesian for "broom".
 
@@ -9,18 +9,19 @@ A macOS disk cleaner for developers, right in your terminal. It scans first and 
 
  Safe to delete
  > [x] Chrome cache               2.4 GB
-   [x] uv cache                   1.6 GB
-   [x] npm cache                  1.1 GB
-    -  VS Code cache              310 MB  in use right now
+   [x] VS Code cache              480 MB
+    -  Slack cache                310 MB  in use right now
+    -  Safari cache            no access  needs Full Disk Access
 
  Review first
-   [ ] Android emulators          8.9 GB
-   [ ] Playwright browsers        586 MB
+   [ ] macOS wallpaper videos     3.9 GB
+   [ ] Spotify cache              1.1 GB
+   [ ] Telegram cache             640 MB
 
  Logins and bookmarks are kept
  ~/Library/Caches/Google/Chrome
 
- Selected: 3 items, 5.1 GB
+ Selected: 2 items, 2.9 GB
  ↑↓ move  space select  a all safe  n none  enter delete  r rescan  q quit
 ```
 
@@ -39,6 +40,14 @@ Then run `sapu`. Run the same line again to update. To remove it, delete `~/.loc
 You need macOS 12 or newer, on Apple silicon or Intel. Nothing else has to be installed. The [installer](install.sh) is short: it downloads the latest release, checks its checksum, and puts one file in `~/.local/bin`. It never uses `sudo`.
 
 With Go you can also run `go install github.com/wafieabiyya/sapu@latest`.
+
+## What it finds
+
+- **Safe to delete:** caches of well-known apps and developer tools, such as Chrome, Safari, Firefox, Slack, VS Code, npm and Xcode. The apps rebuild them, so they are selected for you.
+- **Review first:** caches of every other app on your Mac, found automatically. They are usually rebuilt too, but a few apps keep things there that you would miss, such as offline songs. Nothing here is ever selected for you.
+- **Report only** (in `sapu scan`): data left behind by some removed apps, and old installers in Downloads.
+
+macOS keeps some folders private, such as Safari's. If an item says **no access**, open System Settings > Privacy & Security > Full Disk Access, turn it on for your terminal app, and open a new window. macOS may also ask whether your terminal may access data from other apps. If you say no, `sapu` just skips those.
 
 ## Usage
 
@@ -60,9 +69,9 @@ First time? Start with `sapu scan`, which cannot delete anything.
 
 ## Safety
 
-- **It only deletes listed locations.** They are in [`catalog.go`](catalog.go), and there is no free-form path input.
+- **It only deletes caches and the items in its catalog.** The places are fixed in [`catalog.go`](catalog.go) and [`detect.go`](detect.go), and there is no free-form path input. Caches of macOS itself are never touched.
 - **It skips apps that are running**, such as the Chrome cache while Chrome is open. It checks again right before deleting.
-- **Items that can lose data are never selected for you**, and you have to type `yes` to delete them.
+- **Items to review are never selected for you**, and you have to type `yes` to delete them.
 - **Project dependencies are only reported.** An old-looking `node_modules` can be the only install of a project you still work on.
 - **Docker volumes are never touched**, because they may hold databases.
 - **Symlinks and mounted disks are refused**, and so is `sudo`.
@@ -91,7 +100,7 @@ go run .
 go test ./...
 ```
 
-The tests use a fake home and never touch your real data. To add something to clean, add an `item` to `catalog.go`. Use the `safe` level only if the content is rebuilt automatically, and `review` for everything else.
+The tests use a fake home and never touch your real data. Caches of new apps are found without any change. To move an app to "Safe to delete", or to add something that is not a normal cache, add an `item` to `catalog.go`. Use the `safe` level only if the content is rebuilt automatically, and `review` for everything else.
 
 ## License
 
