@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""sapu - pembersih disk macOS yang memindai dulu dan bertanya sebelum menghapus.
+
+Aturan yang dipegang:
+  * Hanya path di KATALOG yang bisa dihapus. Tidak ada input path bebas.
+  * Level "aman" bisa dibuat ulang otomatis. Level "tinjau" harus dipilih satu per satu.
+  * Item yang aplikasinya sedang berjalan dilewati.
+  * node_modules proyek hanya dilaporkan, volume Docker tidak pernah disentuh.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+VERSI = "0.1.0"
+HOME = Path.home()
+AS = "Library/Application Support"
+RIWAYAT = ".local/share/sapu/riwayat.jsonl"
+VOLUME = "/System/Volumes/Data"
+
+Item = namedtuple("Item", "id nama level pola proses catatan")
+
+
+def _electron(folder, app):
+    """Folder cache standar milik aplikasi Electron (bukan data login atau dokumennya)."""
+    dasar = [f"{AS}/{folder}", f"{AS}/{folder}/Partitions/*"]
+    cache = ["Cache", "Code Cache", "GPUCache", "Service Worker/CacheStorage"]
+    return [f"{d}/{c}" for d in dasar for c in cache], rf"/{re.escape(app)}\.app/"
+
+
+def _item_electron(id_, folder, app):
+    pola, proses = _electron(folder, app)
+    return Item(id_, f"Cache {app}", "aman", pola, proses, "Dibuat ulang saat aplikasi dibuka")
+
+
+KATALOG = [
+    Item("chrome", "Cache Chrome", "aman",
+         ["Library/Caches/Google/Chrome", "Library/Caches/Google/Chrome-headless"],
+         r"/Google Chrome\.app/Contents/MacOS/Google Chrome", "Login dan bookmark tidak ikut"),
+    Item("google-updater", "Cache updater Google", "aman",
+         [f"{AS}/Google/GoogleUpdater/crx_cache"], r"GoogleUpdater", "Diunduh ulang bila perlu"),
+    Item("npm", "Cache npm", "aman", [".npm/_cacache"],
+         r"\bnpm (install|ci|i)\b", "npm install berikutnya lebih lama"),
+    Item("pnpm", "Store pnpm", "aman", ["Library/pnpm/store"],
+         r"\bpnpm\b", "pnpm install berikutnya lebih lama"),
+    Item("yarn", "Cache Yarn", "aman", ["Library/Caches/Yarn"], r"\byarn (install|add)\b",
+         "yarn install berikutnya lebih lama"),
+    Item("bun", "Cache Bun", "aman", [".bun/install/cache"], r"\bbun (install|add)\b",
+         "bun install berikutnya lebih lama"),
+    Item("nvm", "Unduhan nvm", "aman", [".nvm/.cache"], None, "Versi Node terpasang tidak ikut"),
+    Item("uv", "Cache uv", "aman", [".cache/uv"], r"\.cache/uv/|(^|/)uvx? ",
+         "Skrip uv mengunduh ulang library sekali"),
+    Item("pip", "Cache pip", "aman", ["Library/Caches/pip"], r"\bpip3? install\b", "Diunduh ulang"),
+    Item("composer", "Cache Composer", "aman", ["Library/Caches/composer"], r"\bcomposer\b",
+         "Diunduh ulang"),
+    Item("homebrew", "Unduhan Homebrew", "aman", ["Library/Caches/Homebrew"],
+         r"\bbrew\.(sh|rb)\b", "Paket terpasang tidak ikut"),
+    Item("go-build", "Cache build Go", "aman", ["Library/Caches/go-build"],
+         r"\bgo (build|test|run)\b", "Build pertama lebih lama"),
+    Item("gradle", "Cache Gradle", "aman", [".gradle/caches", ".gradle/wrapper/dists"],
+         r"[Gg]radle", "Build pertama lebih lama"),
+    Item("dart", "Cache Dart dan Flutter", "aman", [".dartServer", ".pub-cache/hosted"],
+         r"\b(dart|flutter)\b", "Diunduh ulang saat pub get"),
+    Item("xcode", "DerivedData Xcode", "aman", ["Library/Developer/Xcode/DerivedData"],
+         r"/Xcode\.app/|xcodebuild", "Build pertama lebih lama"),
+    Item("vscode", "Cache VS Code", "aman",
+         [f"{AS}/Code/CachedExtensionVSIXs", f"{AS}/Code/CachedData", f"{AS}/Code/Cache",
+          f"{AS}/Code/Code Cache"],
+         r"/Visual Studio Code\.app/", "Riwayat lokal file tidak ikut"),
+    _item_electron("postman", "Postman", "Postman"),
+    _item_electron("notion", "Notion", "Notion"),
+    _item_electron("slack", "Slack", "Slack"),
+    _item_electron("openchamber", "OpenChamber", "OpenChamber"),
+
+    Item("playwright", "Browser Playwright", "tinjau", ["Library/Caches/ms-playwright"],
+         r"ms-playwright", "Proyek yang memakainya perlu: npx playwright install"),
+    Item("huggingface", "Model Hugging Face", "tinjau", [".cache/huggingface/hub"], None,
+         "Model diunduh ulang, bisa beberapa GB"),
+    Item("torch", "Model PyTorch Hub", "tinjau", [".cache/torch"], None, "Model diunduh ulang"),
+    Item("android-emulator", "Emulator Android", "tinjau", [".android/avd"],
+         r"qemu-system|emulator64", "Data di dalam emulator hilang permanen"),
+    Item("android-sdk", "Android SDK", "tinjau", ["Library/Android/sdk"],
+         r"Android Studio|qemu-system|/adb\b", "Proyek Android tidak bisa di-build"),
+    Item("sdkman", "SDKMAN (Java, Gradle)", "tinjau", [".sdkman"], r"\bjava\b",
+         "Proyek Java tidak bisa di-build; baris SDKMAN di .zshrc perlu dihapus"),
+    Item("maven", "Repository Maven", "tinjau", [".m2/repository"], r"\bjava\b", "Diunduh ulang"),
+    Item("simulator", "Simulator iOS", "tinjau", ["Library/Developer/CoreSimulator/Devices"],
+         r"Simulator\.app|CoreSimulatorService", "Data di dalam simulator hilang permanen"),
+    Item("wallpaper", "Video wallpaper macOS", "tinjau",
+         [f"{AS}/com.apple.wallpaper/aerials/videos"], None, "Video yang aktif diunduh lagi"),
+]
+
+# Data aplikasi yang hanya dilaporkan bila aplikasinya sudah tidak terpasang.
+SISA_APLIKASI = [
+    ("Notion", f"{AS}/Notion"), ("Postman", f"{AS}/Postman"), ("Local", f"{AS}/Local"),
+    ("Slack", f"{AS}/Slack"), ("Discord", f"{AS}/discord"), ("zoom.us", f"{AS}/zoom.us"),
+    ("Android Studio", f"{AS}/Google/AndroidStudio*"), ("Windsurf", ".codeium/windsurf"),
+    ("RapidMiner Studio", ".RapidMiner"), ("CapCut", "Library/Containers/com.lemon.lvoverseas"),
+    ("Football Manager 2024", f"{AS}/Sports Interactive"),
+]
+
+# Folder yang sering besar tetapi diblokir privasi macOS.
+SERING_DIBLOKIR = [
+    ("Trash", ".Trash"), ("Backup iPhone", f"{AS}/MobileSync"),
+    ("Foto", "Pictures/Photos Library.photoslibrary"), ("Messages", "Library/Messages"),
+    ("Mail", "Library/Mail"), ("Profil Chrome", f"{AS}/Google/Chrome"),
+]
+
+AKAR_PROYEK = ["Work", "Projects", "playground", "Development", "Developer", "Code", "code",
+               "dev", "src", "Sites", "Documents/GitHub", ".local/share/opencode/worktree"]
+KUNCI_JS = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb")
+
+
+# ---------- alat bantu ----------
+
+def jalankan(perintah, batas=60):
+    try:
+        h = subprocess.run(perintah, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, errors="replace", timeout=batas)
+        return h.returncode, h.stdout, h.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+
+
+def warna(kode, teks):
+    return f"\033[{kode}m{teks}\033[0m" if sys.stdout.isatty() else teks
+
+
+def tebal(t):
+    return warna("1", t)
+
+
+def redup(t):
+    return warna("2", t)
+
+
+def ukuran(kb):
+    if kb >= 1048576:
+        return f"{kb / 1048576:.1f} GB"
+    return f"{kb / 1024:.0f} MB" if kb >= 1024 else f"{kb} KB"
+
+
+def du_kb(path):
+    """Ukuran di disk dalam KB. None bila tidak terukur, supaya tidak tampil sebagai 0."""
+    _, out, _ = jalankan(["du", "-xsk", str(path)], batas=90)
+    m = re.match(r"\s*(\d+)\s", out)
+    return int(m.group(1)) if m else None
+
+
+def ukur_banyak(paths):
+    paths = list(paths)
+    with ThreadPoolExecutor(4) as ex:
+        return dict(zip(paths, ex.map(du_kb, paths)))
+
+
+def disk():
+    d = shutil.disk_usage(VOLUME if os.path.isdir(VOLUME) else "/")
+    return {"kosong_kb": d.free // 1024, "total_kb": d.total // 1024}
+
+
+def proses_berjalan():
+    kode, out, _ = jalankan(["ps", "-axo", "pid=,command="], batas=15)
+    if kode != 0:
+        return None
+    sendiri = {str(os.getpid()), str(os.getppid())}
+    return [b.strip() for b in out.splitlines() if b.split(None, 1)[:1] and
+            b.split(None, 1)[0] not in sendiri]
+
+
+def sedang_dipakai(item, proses):
+    if not item.proses:
+        return False
+    if proses is None:  # daftar proses tidak terbaca: anggap dipakai
+        return True
+    pola = re.compile(item.proses)
+    return any(pola.search(p.split(None, 1)[1]) for p in proses if " " in p)
+
+
+def lokasi(item):
+    hasil = []
+    for pola in item.pola:
+        for p in sorted(HOME.glob(pola)):
+            if p not in hasil:
+                hasil.append(p)
+    return hasil
+
+
+def boleh_dihapus(path):
+    """Tolak symlink dan path yang sebenarnya berada di luar home."""
+    rumah = HOME.resolve()
+    if path.is_symlink():
+        return False
+    asli, relatif = path.resolve(), path.relative_to(HOME)
+    if rumah not in asli.parents or asli != rumah / relatif:
+        return False
+    return len(relatif.parts) >= 2 or any(str(relatif) in i.pola for i in KATALOG)
+
+
+def tanya(teks):
+    if not sys.stdin.isatty():
+        print("Tidak ada terminal untuk konfirmasi. Tambahkan --ya bila memang yakin.")
+        return False
+    try:
+        return input(f"{teks} Ketik 'ya' untuk lanjut: ").strip().lower() == "ya"
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
+def kumpulkan():
+    proses = proses_berjalan()
+    peta = {i.id: lokasi(i) for i in KATALOG}
+    kb = ukur_banyak(p for ps in peta.values() for p in ps)
+    hasil = []
+    for i in KATALOG:
+        ada = peta[i.id]
+        if not ada:
+            continue
+        hasil.append({"item": i, "path": ada, "kb": sum(kb[p] or 0 for p in ada),
+                      "gagal": any(kb[p] is None for p in ada), "dipakai": sedang_dipakai(i, proses)})
+    return sorted(hasil, key=lambda h: -h["kb"])
+
+
+# ---------- perintah ----------
+
+def tampil_disk():
+    d = disk()
+    print(f"Ruang kosong {tebal(ukuran(d['kosong_kb']))} dari {ukuran(d['total_kb'])}")
+
+
+def cetak_item(h):
+    tanda = "  sedang dipakai, akan dilewati" if h["dipakai"] else ""
+    angka = "tak terukur" if h["gagal"] and not h["kb"] else ukuran(h["kb"])
+    print(f"  {angka:>11}  {h['item'].id:<17} {h['item'].nama:<26} "
+          f"{redup(h['item'].catatan)}{warna('33', tanda)}")
+
+
+def aplikasi_terpasang(nama):
+    return any((d / f"{nama}.app").exists() for d in
+               (Path("/Applications"), Path("/Applications/Utilities"), HOME / "Applications"))
+
+
+def cmd_scan(a):
+    hasil = [h for h in kumpulkan() if h["kb"] >= 1024 or h["gagal"]]
+    if a.json:
+        print(json.dumps({"disk": disk(), "item": [
+            {"id": h["item"].id, "level": h["item"].level, "kb": h["kb"], "dipakai": h["dipakai"],
+             "path": [str(p) for p in h["path"]]} for h in hasil]}, indent=2))
+        return 0
+    tampil_disk()
+    for level, judul in (("aman", "Aman dihapus (sapu bersih)"),
+                         ("tinjau", "Perlu ditinjau (sapu bersih --pilih ID)")):
+        grup = [h for h in hasil if h["item"].level == level]
+        print(f"\n{tebal(judul)}: {ukuran(sum(h['kb'] for h in grup))}")
+        for h in grup:
+            cetak_item(h)
+        if not grup:
+            print("  tidak ada")
+
+    sisa = [(n, p) for n, pola in SISA_APLIKASI if not aplikasi_terpasang(n)
+            for p in HOME.glob(pola)]
+    unduhan = HOME / "Downloads"
+    try:
+        for p in unduhan.iterdir():
+            if re.search(r"\.(dmg|pkg|iso|xip|pkg\.zip)$", p.name, re.I):
+                sisa.append(("Installer", p))
+    except OSError:
+        pass
+    kb = ukur_banyak(p for _, p in sisa)
+    sisa = sorted(((kb[p] or 0, n, p) for n, p in sisa), key=lambda s: -s[0])
+    sisa = [s for s in sisa if s[0] >= 51200]
+    if sisa:
+        print(f"\n{tebal('Hanya laporan')}: aplikasi tidak ditemukan atau installer lama")
+        for k, n, p in sisa:
+            print(f"  {ukuran(k):>11}  {n:<17} ~/{p.relative_to(HOME)}")
+
+    blokir = []
+    for n, p in SERING_DIBLOKIR:
+        try:
+            os.listdir(HOME / p)
+        except PermissionError:
+            blokir.append(n)
+        except OSError:
+            pass
+    if blokir:
+        print(f"\nDiblokir macOS, cek sendiri di System Settings > General > Storage:\n  "
+              f"{', '.join(blokir)}")
+    print(redup("\nLihat juga: sapu docker, sapu proyek, sapu besar"))
+    return 0
+
+
+def pecah_id(teks):
+    return [t for t in (teks or "").replace(" ", "").split(",") if t]
+
+
+def catat(data):
+    f = HOME / RIWAYAT
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with open(f, "a") as o:
+        o.write(json.dumps(data) + "\n")
+
+
+def hapus(path):
+    """Hapus satu path. Mengembalikan daftar pesan error, kosong bila bersih."""
+    salah = []
+    if not boleh_dihapus(path):
+        return [f"ditolak karena symlink atau di luar home: {path}"]
+    if path.is_dir():
+        shutil.rmtree(path, onerror=lambda _f, p, e: salah.append(f"{p}: {e[1]}"))
+    else:
+        try:
+            path.unlink()
+        except OSError as e:
+            salah.append(f"{path}: {e}")
+    return salah
+
+
+def cmd_bersih(a):
+    pilih, kecuali = pecah_id(a.pilih), pecah_id(a.kecuali)
+    asing = [i for i in pilih + kecuali if i not in {k.id for k in KATALOG}]
+    if asing:
+        print(f"ID tidak dikenal: {', '.join(asing)}. Lihat daftarnya dengan: sapu scan")
+        return 2
+    semua = kumpulkan()
+    target = [h for h in semua if h["kb"] >= (1 if pilih else 1024) and h["item"].id not in kecuali and
+              (h["item"].id in pilih if pilih else h["item"].level == "aman")]
+    lewati = [h for h in target if h["dipakai"]]
+    target = [h for h in target if not h["dipakai"]]
+    for h in lewati:
+        print(f"Dilewati, sedang dipakai: {h['item'].nama}")
+    if not target:
+        print("Tidak ada yang perlu dihapus.")
+        return 0
+
+    print(tebal(f"Akan dihapus permanen: {ukuran(sum(h['kb'] for h in target))}"))
+    for h in target:
+        cetak_item(h)
+        for p in h["path"]:
+            print(redup(f"               ~/{p.relative_to(HOME)}"))
+    if a.simulasi:
+        print("\nSimulasi saja, tidak ada yang dihapus.")
+        return 0
+    perlu_tinjau = any(h["item"].level == "tinjau" for h in target)
+    if a.ya and perlu_tinjau:
+        print("\nItem level tinjau tetap butuh konfirmasi, --ya diabaikan.")
+    if not (a.ya and not perlu_tinjau) and not tanya("\nTidak bisa dibatalkan."):
+        print("Dibatalkan, tidak ada yang dihapus.")
+        return 1
+
+    sebelum, terhapus, masalah = disk(), [], []
+    proses = proses_berjalan()  # cek ulang, konfirmasi bisa makan waktu lama
+    for h in target:
+        if sedang_dipakai(h["item"], proses):
+            print(f"Dilewati, baru saja dibuka: {h['item'].nama}")
+            continue
+        salah = [s for p in h["path"] for s in hapus(p)]
+        masalah += salah
+        if not any(p.exists() for p in h["path"]):
+            terhapus.append({"id": h["item"].id, "kb": h["kb"]})
+        print(f"  {'sebagian' if salah else 'selesai':<9} {h['item'].nama}")
+    sesudah = disk()
+    catat({"waktu": time.strftime("%Y-%m-%d %H:%M"), "sebelum_kb": sebelum["kosong_kb"],
+           "sesudah_kb": sesudah["kosong_kb"], "item": terhapus})
+    for s in masalah[:10]:
+        print(warna("33", f"  gagal: {s}"))
+    print(f"\nRuang kosong: before {ukuran(sebelum['kosong_kb'])}, "
+          f"after {tebal(ukuran(sesudah['kosong_kb']))}")
+    return 1 if masalah else 0
+
+
+def cmd_docker(a):
+    if not shutil.which("docker"):
+        print("Docker tidak terpasang.")
+        return 0
+    kode, out, _ = jalankan(["docker", "system", "df"], batas=60)
+    if kode != 0:
+        print("Docker sedang mati. Buka Docker Desktop dulu, lalu ulangi.")
+        return 1
+    print(out.rstrip())
+    _, tanpa_nama, _ = jalankan(["docker", "images", "-f", "dangling=true", "-q"])
+    _, daftar, _ = jalankan(["docker", "images", "--no-trunc", "--format",
+                             "{{.ID}}\t{{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}"])
+    _, wadah, _ = jalankan(["docker", "ps", "-aq"])
+    pakai = set()  # cocokkan lewat ID, satu image bisa punya beberapa nama
+    if wadah.split():
+        pakai = set(jalankan(["docker", "inspect", "--format", "{{.Image}}", *wadah.split()])[1].split())
+    baris = [b.split("\t") for b in daftar.splitlines() if "<none>" not in b]
+    bebas = [b[1:] for b in baris if b[0] not in pakai]
+    if bebas:
+        print(f"\n{tebal('Image tanpa container')} (hanya laporan, bisa saja masih dirujuk proyek):")
+        for n, s, u in bebas:
+            print(f"  {s:>9}  {u:<15} {n}")
+    print(f"\nImage tanpa nama: {len(set(tanpa_nama.split()))}")
+    print("Volume tidak pernah disentuh, karena bisa berisi database.")
+    if not a.bersihkan:
+        print(redup("Hapus image tanpa nama dan build cache dengan: sapu docker --bersihkan"))
+        return 0
+    if not a.ya and not tanya("\nHapus image tanpa nama dan seluruh build cache?"):
+        print("Dibatalkan.")
+        return 1
+    sebelum, gagal = disk(), 0
+    for p in (["docker", "image", "prune", "-f"], ["docker", "builder", "prune", "-af"]):
+        k, o, e = jalankan(p, batas=600)
+        gagal |= k != 0
+        print(f"  {' '.join(p[1:3])}: {(o.strip().splitlines() or [e.strip()])[-1]}")
+    time.sleep(5)  # Docker Desktop butuh waktu mengecilkan file disknya
+    sesudah = disk()
+    catat({"waktu": time.strftime("%Y-%m-%d %H:%M"), "sebelum_kb": sebelum["kosong_kb"],
+           "sesudah_kb": sesudah["kosong_kb"], "item": [{"id": "docker", "kb": None}]})
+    print(f"Ruang kosong: before {ukuran(sebelum['kosong_kb'])}, after {ukuran(sesudah['kosong_kb'])}")
+    return 1 if gagal else 0
+
+
+def cari_repo(akar):
+    """Hasilkan (repo, [folder dependency], [symlink node_modules]) tanpa masuk ke dependency."""
+    lewati = {"node_modules", ".venv", "venv", "vendor", ".next", ".git", "Library"}
+    repo, tumpukan = {}, [(Path(r), None, 0) for r in akar]
+    while tumpukan:
+        d, milik, dalam = tumpukan.pop()
+        try:
+            isi = list(os.scandir(d))
+        except OSError:
+            continue
+        nama = {e.name for e in isi}
+        if ".git" in nama:
+            milik, dalam = d, 0
+            repo[d] = {"dep": [], "link": [], "paket": []}
+        if milik and "package.json" in nama and nama & set(KUNCI_JS):
+            repo[milik]["paket"].append(d)
+        for e in isi:
+            if milik and e.name == "node_modules" and e.is_symlink():
+                repo[milik]["link"].append(Path(e.path))
+            if not e.is_dir(follow_symlinks=False):
+                continue
+            if e.name in lewati:
+                sah = e.name in ("node_modules", ".next") or \
+                    (e.name in (".venv", "venv") and os.path.exists(e.path + "/pyvenv.cfg")) or \
+                    (e.name == "vendor" and "composer.json" in nama)
+                if milik and sah:
+                    repo[milik]["dep"].append(Path(e.path))
+            elif dalam < 5:
+                tumpukan.append((Path(e.path), milik, dalam + 1))
+    return repo
+
+
+def terakhir_aktif(repo):
+    _, out, _ = jalankan(["git", "-C", str(repo), "log", "-1", "--format=%ct"], batas=15)
+    _, gd, _ = jalankan(["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"], batas=15)
+    waktu = [int(out)] if out.strip().isdigit() else []
+    try:
+        waktu.append(int(os.path.getmtime(os.path.join(gd.strip(), "logs", "HEAD"))))
+    except OSError:
+        pass
+    return max(waktu) if waktu else None
+
+
+def akar_proyek(folder):
+    if folder:
+        return [Path(f).expanduser().resolve() for f in folder]
+    ada, terlihat = [], set()
+    for r in AKAR_PROYEK:
+        p = HOME / r
+        if p.is_dir() and not any(os.path.samefile(p, q) for q in terlihat):
+            terlihat.add(p)
+            ada.append(p)
+    return ada
+
+
+def pendek(p):
+    try:
+        return f"~/{Path(p).relative_to(HOME)}"
+    except ValueError:
+        return str(p)
+
+
+def cmd_proyek(a):
+    repo = cari_repo(akar_proyek(a.folder))
+    kb = ukur_banyak(p for r in repo.values() for p in r["dep"])
+    tertaut = {}
+    for r in repo.values():
+        for l in r["link"]:
+            tertaut.setdefault(l.resolve(), []).append(l)
+    induk = {}  # semua worktree dari satu repo berbagi git-common-dir
+    for d in repo:
+        _, o, _ = jalankan(["git", "-C", str(d), "rev-parse", "--path-format=absolute",
+                            "--git-common-dir"], batas=15)
+        induk[d] = o.strip() or str(d)
+    jumlah = {}
+    for d, r in repo.items():
+        for p in r["dep"]:
+            kunci = (induk[d], str(p.relative_to(d)))
+            jumlah[kunci] = jumlah.get(kunci, 0) + 1
+    baris = []
+    for d, r in repo.items():
+        aktif = terakhir_aktif(d) if r["dep"] else None
+        for p in r["dep"]:
+            k = kb[p] or 0
+            if k < 51200:
+                continue
+            hari = int((time.time() - aktif) / 86400) if aktif else None
+            ket = []
+            if hari is None:
+                ket.append("aktivitas tidak diketahui")
+            elif hari <= a.hari:
+                ket.append("AKTIF")
+            if tertaut.get(p.resolve()):
+                ket.append(f"dipakai juga oleh {len(tertaut[p.resolve()])} folder lain")
+            if jumlah[(induk[d], str(p.relative_to(d)))] == 1:
+                ket.append("satu-satunya instalasi")
+            baris.append((k, hari, p, ket))
+    baris.sort(key=lambda b: -b[0])
+    print(tebal(f"Dependency proyek di atas 50 MB: {ukuran(sum(b[0] for b in baris))}"))
+    for k, hari, p, ket in baris:
+        umur = "?" if hari is None else f"{hari} hari"
+        print(f"  {ukuran(k):>8}  {umur:>9}  {pendek(p)}\n{'':23}{redup(', '.join(ket))}")
+    print("\nHanya laporan. Hapus sendiri yang proyeknya sudah selesai, bisa diinstal ulang nanti.")
+    return 0
+
+
+def paket_hilang(folder, repo):
+    """(semua dependency, yang tidak ditemukan), dicari seperti Node: naik sampai akar repo."""
+    try:
+        isi = json.loads((folder / "package.json").read_text())
+    except (OSError, ValueError):
+        return set(), set()
+    dep = {**isi.get("dependencies", {}), **isi.get("devDependencies", {})}.keys() | set()
+    if (folder / ".pnp.cjs").exists():  # Yarn PnP memang tanpa node_modules
+        return dep, set()
+    naik = [q for q in [folder, *folder.parents] if q == repo or repo in q.parents]
+    return dep, {n for n in dep if not any((q / "node_modules" / n).exists() for q in naik)}
+
+
+def cmd_cek(a):
+    """Cari proyek aktif yang dependency-nya hilang, misalnya setelah pembersihan."""
+    repo, masalah, aktif = cari_repo(akar_proyek(a.folder)), [], 0
+    for d, r in repo.items():
+        t = terakhir_aktif(d)
+        if not t or (time.time() - t) / 86400 > a.hari:
+            continue
+        aktif += 1
+        for p in r["paket"]:
+            dep, hilang = paket_hilang(p, d)
+            if dep and len(hilang) == len(dep):
+                masalah.append(f"dependency belum diinstal: {pendek(p)}")
+            elif hilang:
+                masalah.append(f"{len(hilang)} dari {len(dep)} paket hilang: {pendek(p)}")
+            elif {"playwright", "@playwright/test"} & dep and \
+                    not (HOME / "Library/Caches/ms-playwright").exists():
+                masalah.append(f"browser Playwright belum ada: {pendek(p)}")
+        for l in r["link"]:
+            if not l.exists():
+                masalah.append(f"tautan putus: {pendek(l)}")
+        for v in r["dep"]:
+            if v.name in (".venv", "venv") and not (v / "bin/python").exists():
+                masalah.append(f"Python virtualenv rusak: {pendek(v)}")
+    print(f"{aktif} repo aktif dalam {a.hari} hari terakhir diperiksa.")
+    for m in masalah:
+        print(warna("33", f"  {m}"))
+    if not masalah:
+        print("  Semua dependency ditemukan.")
+    return 1 if masalah else 0
+
+
+def cmd_besar(a):
+    calon = []
+    for d in (HOME, HOME / "Library", HOME / AS, HOME / "Library/Containers"):
+        try:
+            calon += [Path(e.path) for e in os.scandir(d) if e.is_dir(follow_symlinks=False)]
+        except OSError:
+            pass
+    calon = [c for c in calon if c not in (HOME / "Library", HOME / AS, HOME / "Library/Containers")]
+    kb = ukur_banyak(calon)
+    tampil_disk()
+    for p, k in sorted(kb.items(), key=lambda x: -(x[1] or 0))[:a.jumlah]:
+        if k:
+            print(f"  {ukuran(k):>8}  {pendek(p)}")
+    gagal = [pendek(p) for p, k in kb.items() if k is None]
+    if gagal:
+        print(redup(f"Tidak terukur: {', '.join(gagal[:8])}"))
+    return 0
+
+
+def cmd_riwayat(_a):
+    try:
+        baris = [json.loads(b) for b in (HOME / RIWAYAT).read_text().splitlines() if b.strip()]
+    except FileNotFoundError:
+        print("Belum ada riwayat pembersihan.")
+        return 0
+    print(tebal(f"{'Waktu':<17} {'Before':>9} {'After':>9}  Item"))
+    for r in baris:
+        print(f"{r['waktu']:<17} {ukuran(r['sebelum_kb']):>9} {ukuran(r['sesudah_kb']):>9}  "
+              f"{', '.join(i['id'] for i in r['item']) or '-'}")
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="sapu", description="Pembersih disk macOS: pindai dulu, tanya sebelum menghapus.")
+    p.add_argument("--version", action="version", version=f"sapu {VERSI}")
+    s = p.add_subparsers(dest="perintah")
+    q = s.add_parser("scan", help="pindai saja, tidak menghapus (default)")
+    q.add_argument("--json", action="store_true", help="keluaran JSON")
+    q = s.add_parser("bersih", help="hapus item level aman, setelah konfirmasi")
+    q.add_argument("--pilih", metavar="ID,ID", help="hanya item ini, termasuk level tinjau")
+    q.add_argument("--kecuali", metavar="ID,ID", help="lewati item ini")
+    q.add_argument("--simulasi", action="store_true", help="tampilkan saja, tidak menghapus")
+    q.add_argument("--ya", action="store_true", help="tanpa konfirmasi, hanya untuk level aman")
+    q = s.add_parser("docker", help="rincian Docker; --bersihkan untuk image tanpa nama dan build cache")
+    q.add_argument("--bersihkan", action="store_true")
+    q.add_argument("--ya", action="store_true", help="tanpa konfirmasi")
+    for nama, bantu, hari in (("proyek", "laporkan node_modules, virtualenv, vendor per proyek", 60),
+                              ("cek", "cari proyek aktif yang dependency-nya hilang", 30)):
+        q = s.add_parser(nama, help=bantu)
+        q.add_argument("folder", nargs="*", help="folder proyek (default: Work, Projects, dll.)")
+        q.add_argument("--hari", type=int, default=hari, help=f"batas proyek aktif (default {hari})")
+    q = s.add_parser("besar", help="folder terbesar di home")
+    q.add_argument("--jumlah", type=int, default=20)
+    s.add_parser("riwayat", help="before dan after tiap pembersihan")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    a = p.parse_args(argv or ["scan"])
+    if sys.platform != "darwin":
+        print("sapu hanya untuk macOS.")
+        return 2
+    if os.geteuid() == 0:
+        print("Jangan jalankan sapu dengan sudo. Semua yang dibersihkan milik akun Anda sendiri.")
+        return 2
+    return globals()[f"cmd_{a.perintah}"](a)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
