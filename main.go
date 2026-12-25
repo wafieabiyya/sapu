@@ -27,7 +27,7 @@ import (
 	"github.com/charmbracelet/x/term"
 )
 
-const version = "0.4.0"
+const version = "0.4.1"
 
 const help = `sapu - macOS disk cleaner: scans first, asks before deleting.
 

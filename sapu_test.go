@@ -256,11 +256,12 @@ func TestDockerPruneNeverTouchesVolumesOrRemoteHosts(t *testing.T) {
 		if args[0] == "context" {
 			return "unix:///var/run/docker.sock\n", nil
 		}
-		return "", nil
+		return "ID\tSIZE\nTotal:\t60MB\n", nil
 	}
 	t.Setenv("DOCKER_HOST", "")
-	code, _ := b.cli("docker", "--prune", "--yes")
+	code, out := b.cli("docker", "--prune", "--yes")
 	b.code(0, code)
+	b.has(out, "builder prune: Total: 60MB")
 	if !slices.Contains(calls, "builder prune -af") {
 		t.Errorf("build cache was not pruned: %v", calls)
 	}

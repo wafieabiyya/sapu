@@ -76,7 +76,7 @@ func (a *app) dockerReport(prune, yes bool) int {
 		result := "failed"
 		if err == nil {
 			lines := strings.Split(strings.TrimSpace(out), "\n")
-			result = cleanText(lines[len(lines)-1])
+			result = cleanText(strings.Join(strings.Fields(lines[len(lines)-1]), " "))
 		} else {
 			code = 1
 		}
