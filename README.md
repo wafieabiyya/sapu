@@ -1,28 +1,28 @@
 # sapu
 
-Pembersih disk macOS untuk developer. Memindai dulu, lalu bertanya sebelum menghapus.
+A macOS disk cleaner for developers, right in your terminal. It scans first and asks before deleting.
 
-*A macOS disk cleaner for developers. It scans first and asks before deleting. The interface is in Indonesian.*
+*Sapu* is Indonesian for "broom".
 
 ```
 $ sapu
-Ruang kosong 42.0 GB dari 228.3 GB
+42.0 GB free of 228.3 GB
 
-Aman dihapus (sapu bersih): 5.1 GB
-       2.4 GB  chrome            Cache Chrome               Login dan bookmark tidak ikut
-       1.6 GB  uv                Cache uv                   Skrip uv mengunduh ulang library sekali
-       1.1 GB  npm               Cache npm                  npm install berikutnya lebih lama
+Safe to delete (sapu clean): 5.1 GB
+     2.4 GB  chrome            Chrome cache             Logins and bookmarks are kept
+     1.6 GB  uv                uv cache                 uv scripts download their packages once more
+     1.1 GB  npm               npm cache                Next npm install is slower
 
-Perlu ditinjau (sapu bersih --pilih ID): 9.5 GB
-       8.9 GB  android-emulator  Emulator Android           Data di dalam emulator hilang permanen
-       586 MB  playwright        Browser Playwright         Proyek yang memakainya perlu: npx playwright install
+Review first (sapu clean --only ID): 9.5 GB
+     8.9 GB  android-emulator  Android emulators        Data inside the emulators is lost for good
+     586 MB  playwright        Playwright browsers      Projects using it need: npx playwright install
 ```
 
-Angka di atas hanya contoh.
+The numbers above are only an example.
 
-## Pasang
+## Install
 
-Butuh macOS dan Python 3.9 atau lebih baru. Python bawaan Command Line Tools sudah cukup (`xcode-select --install`). Tidak ada library tambahan.
+You need macOS and Python 3.9 or newer. The Python that ships with the Command Line Tools is enough (`xcode-select --install`). There are no other dependencies.
 
 ```bash
 mkdir -p ~/.local/bin
@@ -30,54 +30,54 @@ curl -fsSL https://raw.githubusercontent.com/wafieabiyya/sapu/main/sapu -o ~/.lo
 chmod +x ~/.local/bin/sapu
 ```
 
-Kalau muncul `command not found`, tambahkan foldernya ke `PATH`:
+If you get `command not found`, add the folder to your `PATH` and open a new terminal:
 
 ```bash
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 ```
 
-Untuk melepas, hapus `~/.local/bin/sapu` dan `~/.local/share/sapu`.
+To update, run the `curl` command again. To uninstall, delete `~/.local/bin/sapu` and `~/.local/share/sapu`.
 
-## Pakai
+## Usage
 
-| Perintah | Fungsi |
+| Command | What it does |
 |---|---|
-| `sapu` | Pindai saja, tidak menghapus |
-| `sapu bersih --simulasi` | Tampilkan apa yang akan dihapus |
-| `sapu bersih` | Hapus cache level aman, setelah konfirmasi |
-| `sapu bersih --pilih ID,ID` | Hapus item tertentu, termasuk yang perlu ditinjau |
-| `sapu bersih --kecuali ID,ID` | Lewati item tertentu |
-| `sapu docker` | Rincian Docker; `--bersihkan` untuk image tanpa nama dan build cache |
-| `sapu proyek` | Laporkan `node_modules`, virtualenv, dan `vendor` beserta umur proyeknya |
-| `sapu cek` | Cari proyek aktif yang dependency-nya hilang |
-| `sapu besar` | Folder terbesar di home |
-| `sapu riwayat` | Before dan after tiap pembersihan |
+| `sapu` | Scan only, deletes nothing |
+| `sapu clean --dry-run` | Show what would be deleted |
+| `sapu clean` | Delete safe caches, after you confirm |
+| `sapu clean --only ID,ID` | Delete specific items, including the ones to review |
+| `sapu clean --exclude ID,ID` | Skip specific items |
+| `sapu docker` | Show Docker usage; `--prune` deletes dangling images and the build cache |
+| `sapu projects` | Report `node_modules`, virtualenvs and `vendor` folders, with each project's age |
+| `sapu check` | Find active projects with missing dependencies |
+| `sapu large` | Show the largest folders in your home |
+| `sapu history` | Show free space before and after each cleanup |
 
-Baru pertama kali? Mulai dari `sapu`, lalu `sapu bersih --simulasi`.
+First time? Start with `sapu`, then `sapu clean --dry-run`.
 
-## Pengaman
+## Safety
 
-- **Hanya menghapus lokasi yang terdaftar** di `KATALOG` dalam kodenya. Tidak ada input path bebas.
-- **Aplikasi yang sedang berjalan dilewati**, misalnya cache Chrome saat Chrome terbuka.
-- **Item yang datanya bisa hilang selalu butuh konfirmasi**, walaupun memakai `--ya`.
-- **Dependency proyek hanya dilaporkan.** `node_modules` yang tampak lama bisa jadi satu-satunya instalasi proyek yang masih dikerjakan.
-- **Volume Docker tidak pernah disentuh**, karena bisa berisi database.
-- **Symlink tidak diikuti**, dan `sudo` ditolak.
+- **It only deletes listed locations.** They are in `CATALOG` in the source, and there is no free-form path input.
+- **It skips apps that are running**, such as the Chrome cache while Chrome is open.
+- **Items that can lose data always need confirmation**, even with `--yes`.
+- **Project dependencies are only reported.** An old-looking `node_modules` can be the only install of a project you still work on.
+- **Docker volumes are never touched**, because they may hold databases.
+- **Symlinks are not followed**, and `sudo` is refused.
 
-## Batasan
+## Limitations
 
-- Penghapusan bersifat permanen, tidak lewat Trash.
-- macOS memblokir beberapa folder, seperti Trash, Foto, dan backup iPhone. `sapu` hanya memberi tahu namanya. Cek ukurannya di System Settings > General > Storage.
-- Masih versi awal dan baru dicoba di sedikit Mac. Kalau ada yang aneh, silakan buka issue.
+- Deleting is permanent and does not go through the Trash.
+- macOS blocks some folders, such as Trash, Photos and iPhone backups. `sapu` only names them. Check their size in System Settings > General > Storage.
+- This is an early version, tried on very few Macs. If something looks wrong, please open an issue.
 
-## Menambah item
+## Adding an item
 
-Tambahkan satu baris `Item` di `KATALOG` pada file `sapu`. Pakai level `aman` hanya kalau isinya dibuat ulang otomatis; selain itu pakai `tinjau`. Lalu jalankan ujinya, yang memakai home tiruan dan tidak menyentuh data asli:
+Add an `Item` to `CATALOG` in the `sapu` file. Use the `safe` level only if the content is rebuilt automatically, and `review` for everything else. Then run the tests, which use a fake home and never touch your real data:
 
 ```bash
 python3 test_sapu.py
 ```
 
-## Lisensi
+## License
 
 [MIT](LICENSE)
